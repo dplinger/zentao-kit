@@ -10,6 +10,7 @@ import re
 import urllib.parse
 
 from auth import fetch_page, media_type, upload
+import bug_templates as tpl
 from common import (actions_dir, SkillError, account, digest, missing_error, move_to_trash,
                     plain_key, private_write, read_json, state_dir)
 
@@ -413,6 +414,90 @@ def attachment_notice(attachments, notice):
     return notice + ' ' + hint + '。' if notice else hint + '；上传失败会立即停止，不会写入 Bug。'
 
 
+def apply_template(client, plan, requested):
+    """按 plan.stepsTemplate 选模板、找可填章节、把描述填进去，返回预览要用的模板信息。
+
+    三种结局（对应用户能感知的三种行为）：
+      - 找到章节 → 填进去，清掉该章节的占位提示；
+      - 找不到章节 → 整份模板原样放进 steps，并标记 need_target，让用户指定填到哪；
+      - 指定的章节不存在 / 选中表格 → 直接报错并列出可填章节，不猜。
+    """
+    catalogue = tpl.fetch(client)
+    if not catalogue:
+        raise SkillError('站点没有可用的 Bug 模板（「应用模板」下拉为空）。请按普通流程填写重现步骤。')
+    choice = str(plan.get('stepsTemplate')).strip()
+    picked = next((item for item in catalogue if str(item['index']) == choice), None)
+    if picked is None and choice:
+        picked = next((item for item in catalogue if choice in item['title']), None)
+    if picked is None:
+        raise SkillError('没有匹配「' + choice + '」的模板。可用模板：'
+                         + '；'.join(f"{item['index']} {item['title']}" for item in catalogue))
+    marks = tpl.sections(picked['html'])
+    filling = plan.get('stepsFill') or {}
+    target = filling.get('target')
+    section = tpl.find_by_target(marks, target) if target else tpl.step_section(marks)
+    if target and section is None:
+        raise SkillError('模板「' + picked['title'] + '」里没有章节「' + str(target) + '」。可填章节：'
+                         + ('、'.join(f"{mark['index']} {mark['name']}" for mark in marks) or '无'))
+    content = tpl.paragraphs(filling.get('desc') or '')
+    if not content and requested.get('steps'):
+        content = tpl.paragraphs(tpl.text_of(requested['steps']))
+    info = {'index': picked['index'], 'title': picked['title'], 'chars': picked['chars'],
+            'outline': tpl.outline(marks),
+            'sections': [{'index': mark['index'], 'name': mark['name'], 'kind': mark['kind'],
+                          'chars': mark['chars']} for mark in marks],
+            'catalogue': [{'index': item['index'], 'title': item['title'], 'chars': item['chars']}
+                          for item in catalogue]}
+    if section is None:
+        requested['steps'] = picked['html']
+        info.update(filled=None, need_target=True,
+                    notice='模板「' + picked['title'] + '」里没有识别到「步骤/描述」类章节，已把整份模板放进'
+                           '重现步骤；请指定 Bug 描述填到哪个章节（' + tpl.outline(marks) + '）。')
+        return info
+    if section['kind'] == 'table':
+        raise SkillError('章节「' + section['name'] + '」是表格，不适合直接填正文；请用 target 指定其它章节：'
+                         + '、'.join(f"{mark['index']} {mark['name']}" for mark in marks if mark['kind'] == 'text'))
+    merged, removed = tpl.fill(picked['html'], section, content)
+    requested['steps'] = merged
+    info.update(filled={'section': section['name'], 'chars': len(content), 'removed_placeholders': removed},
+                need_target=False,
+                notice='已套用模板「' + picked['title'] + '」，描述填入「' + section['name'] + '」章节'
+                       + ('；清掉该章节 ' + str(removed) + ' 处占位提示' if removed else '')
+                       + ('' if content else '；本次没有描述内容，该章节仍是空的。'))
+    return info
+
+
+def templates(client, show=None):
+    """只读：列出站点 Bug 模板；show 给编号时附带章节结构与正文摘要。"""
+    catalogue = tpl.fetch(client)
+    if not catalogue:
+        return {'status': 'ok', 'total': 0, 'templates': [],
+                'notice': '站点「应用模板」下拉为空，没有可用模板；按普通流程填写重现步骤即可。'}
+    previews = tpl.render_previews(catalogue)
+    result = {'status': 'ok', 'total': len(catalogue),
+              'templates': [{'index': item['index'], 'title': item['title'], 'preview': item['preview'],
+                             'open_path': item['open_path'], 'preview_url': item['preview_url']}
+                            for item in catalogue],
+              'preview_dir': previews['dir'],
+              'notice': '模板清单上方固定一句「本次已套用 N 号预览；想预览其他模板也可以告诉我」，'
+                        '清单里给出编号、模板名和预览文件名（1.html），列式自行安排；'
+                        '同时用宿主的打开能力把套用后那份完整版式打开，开不了不用改写法，'
+                        '绝不要用 start/open/xdg-open 拉外部浏览器。'
+                        '预览文件在个人状态目录的 runs/template-previews 下，按编号命名。'
+                        '选定编号后在 bug-prepare 的 plan 里给 stepsTemplate，并用 stepsFill.desc 提供描述内容。'}
+    if show:
+        picked = next((item for item in catalogue if item['index'] == int(show)), None)
+        if picked is None:
+            raise SkillError('没有编号 ' + str(show) + ' 的模板；共 ' + str(len(catalogue)) + ' 个。')
+        marks = tpl.sections(picked['html'])
+        result['detail'] = {'index': picked['index'], 'title': picked['title'],
+                            'outline': tpl.outline(marks),
+                            'sections': [{'index': mark['index'], 'name': mark['name'], 'kind': mark['kind'],
+                                          'chars': mark['chars'], 'sample': mark['sample']} for mark in marks],
+                            'plain': tpl.text_of(picked['html'])[:400]}
+    return result
+
+
 def prepare(plan, client, source_path=None):
     """绑定账号及远端版本生成审阅摘要，绝不写站点。"""
     action = plan.get('action')
@@ -420,6 +505,7 @@ def prepare(plan, client, source_path=None):
         raise SkillError('Bug 操作仅支持 create/update/confirm/close/activate/resolve。')
     requested = plan.get('fields')
     validate(action, requested)
+    template_view = None
     attachments = read_attachments(plan.get('attachments')) if plan.get('attachments') else []
     if attachments and action not in ATTACH_ACTIONS:
         raise SkillError('只有创建或修改 Bug 支持附带图片。')
@@ -449,6 +535,9 @@ def prepare(plan, client, source_path=None):
                 requested['branch'] = branch_of_product(client, product)
                 branch_notice = (f"分支未指定，已按该产品已有 Bug 推断为 {requested['branch']}；"
                                  "如属其它分支请显式给出。")
+        # 模板必须在 body 定稿前套用：填好的内容就是本次要提交的 steps。
+        if plan.get('stepsTemplate'):
+            template_view = apply_template(client, plan, requested)
         body = requested.copy()
     else:
         product = ident(before['product'])
@@ -463,18 +552,56 @@ def prepare(plan, client, source_path=None):
             raise SkillError('仅能重新激活已解决或已关闭的 Bug。')
         # 修改走 v1，也只发送用户指定的字段，避免覆盖其他已有信息。
         body = requested.copy()
+    # 建 Bug 时站点若有「应用模板」，即使本次没套用也要把清单摆出来：
+    # 否则模型容易自己手写模板内容，用户也无从知道有模板可选。
+    template_choices = []
+    template_hint = ''
+    previews = {}
+    if action == 'create' and template_view is None:
+        try:
+            catalogue = tpl.fetch(client)
+        except SkillError as exc:
+            catalogue = []
+            template_hint = '未能读取站点 Bug 模板：' + str(exc)
+        if catalogue:
+            previews = tpl.render_previews(catalogue)
+            template_choices = [{'index': item['index'], 'title': item['title'], 'preview': item['preview'],
+                                 'open_path': item['open_path'], 'preview_url': item['preview_url']}
+                                for item in catalogue]
+            template_hint = ('站点有 ' + str(len(catalogue)) + ' 个 Bug 描述模板，清单在 templates 字段。'
+                             '预览照常给出完整字段表（不套模板也要给），模板清单上方固定一句'
+                             '「本次已套用 N 号预览；想预览其他模板也可以告诉我」，清单里给编号、模板名、'
+                             '预览文件名（1.html）；并把套用后那份完整版式打开。')
     snapshot = {'action': action, 'bug': bug_id, 'product': product, 'account': client.account,
                 'base_url': client.base, 'body': body, 'requested': requested,
                 'before_digest': digest(before) if before else None,
                 'before_status': before.get('status') if before else None,
                 'before_confirmed': before.get('confirmed') if before else None,
                 'attachments': attachments}
+    # 版式预览固定同名覆盖，路径写进快照：提交成功后就按这个路径移入回收站。
+    if template_view and requested.get('steps'):
+        # 预览阶段图片尚未上传，把 {imgN} 换成占位说明，避免用户以为图丢了。
+        preview_markup = str(requested['steps'])
+        for index, item in enumerate(attachments, 1):
+            box = ('<p style="border:1px dashed #999;padding:16px;color:#666">［图片 '
+                   + str(index) + '：' + item['name'] + '，提交时上传后显示］</p>')
+            preview_markup = preview_markup.replace('{img' + str(index) + '}', box)
+        template_view['preview'] = tpl.preview_file(preview_markup)
+        snapshot['preview'] = template_view['preview']
     if source_path:
         # 摘要以磁盘原文为准：prepare 会补齐 resolvedBuild，若拿补齐后的内存对象算摘要，
         # submit 再读文件比对必然不相等 → 假失败「Bug 草稿已修改」（台账 D10）。
         snapshot.update(source_path=str(Path(source_path).resolve()),
                         source_digest=digest(read_json(source_path)))
     review = digest(snapshot)
+    # 套用模板后 steps 是十几 KB 的富文本，预览里只给规模与落点，内容看 template.preview 文件。
+    changes = {}
+    for key, value in requested.items():
+        if template_view and key == 'steps':
+            changes[key] = ('模板套用后的重现步骤共 ' + str(len(str(value)))
+                            + ' 字符，结构见 template，完整版式见 template.preview')
+            continue
+        changes[key] = redact(value) if isinstance(value, str) else value
     private_write(actions_dir() / f'{review}.json', snapshot)
     return {'status': 'preview_only', 'review': review, 'action': action, 'bug': bug_id,
             'product': product, 'title': redact(before.get('title') if before else requested.get('title')),
@@ -482,10 +609,16 @@ def prepare(plan, client, source_path=None):
             'after_status': STATUS.get(action, snapshot['before_status']),
             'before_fields': {k: redact(before.get(k)) if isinstance(before.get(k), str) else before.get(k)
                               for k in requested if before and k not in ('comment', 'mailto')},
-            'changes': {k: redact(v) if isinstance(v, str) else v for k, v in requested.items()},
+            'changes': changes,
+            'template': template_view,
+            'templates': template_choices,
+            'preview_dir': previews.get('dir', ''),
             'attachments': [{'name': item['name'], 'bytes': item['bytes'],
                              'sha256': item['sha256'][:8]} for item in attachments],
-            'notice': ' '.join(x for x in (attachment_notice(attachments, update_notice(action, requested, before)), build_notice, branch_notice) if x),
+            'notice': ' '.join(x for x in (template_view.get('notice') if template_view else '',
+                                           template_hint,
+                                           attachment_notice(attachments, update_notice(action, requested, before)),
+                                           build_notice, branch_notice) if x),
             'message': '请核对 Bug 操作；确认无误后回复“确认执行”。'}
 
 
@@ -639,6 +772,12 @@ def execute(review, confirmation, client):
                     and source.parent.parent == root / 'runs' and not source.is_symlink()
                     and source.resolve().parent.parent == root / 'runs'):
                 move_to_trash(source.parent, root)
+            # 套用模板时生成的版式预览也是过程文件：提交成功后一并清理。
+            # 文件名固定，重复预览只留一份，删它即清干净本次流程的产物。
+            preview = Path(str(snapshot.get('preview') or ''))
+            if (preview.name and preview.exists() and not preview.is_symlink()
+                    and preview.resolve().parent == root / 'runs'):
+                move_to_trash(preview, root)
             move_to_trash(path, state_dir())
             move_to_trash(receipt, state_dir())
         except SkillError:

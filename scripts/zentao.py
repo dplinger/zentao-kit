@@ -571,6 +571,8 @@ def main():
     p.add_argument('--execution', required=True, type=int)
     p = sub.add_parser('bug-detail', help='读取指定 Bug 的详情摘要')
     p.add_argument('--bug', required=True, type=int)
+    p = sub.add_parser('bug-templates', help='列出站点的 Bug 步骤模板（同新建页「应用模板」下拉）')
+    p.add_argument('--show', type=int, help='显示指定编号模板的章节结构与正文摘要')
     p = sub.add_parser('builds', help='读取项目或执行的构建列表（不含虚拟版本 trunk）')
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument('--project', type=int)
@@ -690,9 +692,10 @@ def main():
         from bugs import fetch_bugs
         return fetch_bugs(client.session, client.account, args.bug, args.scope)
     if args.command in ('product-find', 'bug-products', 'bug-projects', 'bug-executions', 'bug-detail',
-                        'builds', 'resolve-builds', 'bug-prepare', 'bug-submit'):
+                        'builds', 'resolve-builds', 'bug-prepare', 'bug-submit', 'bug-templates'):
         from bug_actions import (builds as list_builds, bug_list, find_products, resolved_build_options,
-                                 view, prepare as prepare_bug, execute as execute_bug)
+                                 view, prepare as prepare_bug, execute as execute_bug,
+                                 templates as bug_templates)
         if args.command == 'builds':
             return list_builds(client, project=args.project, execution=args.execution)
         if args.command == 'resolve-builds':
@@ -707,6 +710,8 @@ def main():
             return bug_list(client, 'executions', args.execution)
         if args.command == 'bug-detail':
             return view(client, args.bug)
+        if args.command == 'bug-templates':
+            return bug_templates(client, args.show)
         if args.command == 'bug-prepare':
             return prepare_bug(read_json(args.plan), client, args.plan)
         return execute_bug(args.review, args.confirm, client)

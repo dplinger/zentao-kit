@@ -70,7 +70,7 @@ SPECS = {
 def system_options(client, product):
     """读取产品的「所属应用」候选——页面保存时用的就是这个接口。
 
-    返回 `[{'text': '管控中心', 'value': 2}]`；取不到时返回空列表，由调用方决定怎么报错。
+    返回 `[{'text': '示例应用', 'value': 2}]`；取不到时返回空列表，由调用方决定怎么报错。
     """
     from auth import fetch_page
     try:
